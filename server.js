@@ -1,6 +1,8 @@
 const http = require('http');
 const Afip = require('@afipsdk/afip.js');
 const { createClient } = require('@supabase/supabase-js');
+const { randomUUID } = require('crypto');
+const cobro = require('./cobro');
 
 const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
 
@@ -229,18 +231,255 @@ async function emitirComprobante({ sucursal_id, punto_venta, tipo_comprobante, t
     CondicionIVAReceptorId: esFacturaA ? 1 : 5,
   };
 
-  const res = await afip.ElectronicBilling.createNextVoucher(data);
+  // Lo mismo que createNextVoucher del SDK, en sus dos pasos. Así se sabe
+  // dónde falló: si no se pudo leer el último número, la factura no salió
+  // seguro; si falló al pedirla, puede haber salido igual (e.dudosa).
+  const numero = (await afip.ElectronicBilling.getLastVoucher(puntoVenta, cbteTipo)) + 1;
+  let res;
+  try {
+    res = await afip.ElectronicBilling.createVoucher({ ...data, CbteDesde: numero, CbteHasta: numero });
+  } catch (e) {
+    if (cobro.quedaEnDuda(e)) e.dudosa = true;
+    throw e;
+  }
+  if (!res || !res.CAE) throw new Error('ARCA no dio el CAE');
 
   return {
     cae: res.CAE,
     cae_vencimiento: res.CAEFchVto,
-    numero: res.voucherNumber,
+    numero,
     punto_venta: puntoVenta,
     tipo_comprobante,
     importe_total: total,
     importe_neto: neto,
     importe_iva: iva,
   };
+}
+
+// ── ANTES DE EMITIR: LA VENTA ──────────────────────────────────────────
+
+const ops = () => sb.schema('ops');
+
+// Lee con tres intentos. Si no se puede leer, NO se emite: preferimos una
+// factura para hacer después que una por una venta que no se cobró.
+async function leer(consulta) {
+  let error = null;
+  for (let i = 1; i <= 3; i++) {
+    try {
+      const r = await consulta();
+      if (!r.error) return r.data;
+      error = r.error;
+    } catch (e) { error = e; }
+    if (i < 3) await new Promise(ok => setTimeout(ok, 300 * i));
+  }
+  throw new Error('no se pudo leer la venta en la base (' + (error?.message || error) + ')');
+}
+const leerVenta = id => leer(() => ops().from('ventas_pos').select('*').eq('id', id).maybeSingle());
+
+// Las que emitió este proceso, por si la base no pudo guardar ninguno de los
+// dos registros: un segundo pedido de la misma venta no saca otra.
+const EMITIDAS = new Map();
+function recordarEmitida(id, r) {
+  EMITIDAS.set(String(id), r);
+  if (EMITIDAS.size > 500) EMITIDAS.delete(EMITIDAS.keys().next().value);
+}
+
+// La factura que la venta ya tiene, o null. Manda el registro fiscal.
+async function facturaDe(v) {
+  const filas = await leer(() => ops().from('facturas_emitidas').select('*').eq('venta_pos_id', v.id).order('id').limit(1));
+  const f = filas && filas[0];
+  if (f && f.cae) {
+    return { cae: f.cae, cae_vencimiento: f.cae_vencimiento, numero: f.numero, punto_venta: f.punto_venta,
+      tipo_comprobante: f.tipo_comprobante, importe_total: Number(f.importe_total), importe_neto: Number(f.importe_neto),
+      importe_iva: Number(f.importe_iva), cliente_cuit: f.cliente_cuit || null };
+  }
+  const dx = v.datos_extra || {};
+  if (dx.cae) {
+    return { cae: dx.cae, cae_vencimiento: dx.cae_vencimiento || null, numero: dx.numero_comprobante || null, punto_venta: dx.punto_venta || null,
+      tipo_comprobante: dx.tipo_comprobante_detalle || null, importe_total: Number(v.monto_total) || 0,
+      importe_neto: dx.importe_neto ?? null, importe_iva: dx.importe_iva ?? null, cliente_cuit: dx.cliente_cuit || null };
+  }
+  return EMITIDAS.get(String(v.id)) || null;
+}
+
+const datosFiscales = (r, cliente) => ({
+  cae: r.cae,
+  cae_vencimiento: r.cae_vencimiento,
+  numero_comprobante: r.numero,
+  punto_venta: r.punto_venta,
+  importe_iva: r.importe_iva,
+  importe_neto: r.importe_neto,
+  tipo_comprobante_detalle: r.tipo_comprobante,
+  cliente_cuit: cliente?.cuit || null,
+  cliente_direccion: cliente?.direccion || null,
+});
+
+// Un pedido de factura, de punta a punta. Corre SIEMPRE adentro de la cola:
+// mirar si la venta ya tiene factura, emitirla y guardarla es una sola cosa,
+// así dos pedidos de la misma venta (dos ventanas, la caja y el reloj) no
+// sacan dos.
+async function facturarPedido(pedido) {
+  const ventaId = pedido.venta_pos_id || null;
+  let payload = pedido, pf = null, propia = false;
+
+  if (ventaId) {
+    const v = await leerVenta(ventaId);
+    if (!v) return { ok: false, error: 'No se encontró esa venta: no se emitió nada.' };
+
+    const ya = await facturaDe(v);
+    if (ya) {
+      // Si el dato no había quedado copiado en la venta, se copia ahora.
+      const { cliente_cuit, ...r } = ya;
+      if (!v.datos_extra?.cae) await anotarEnVenta(ventaId, datosFiscales(ya, { cuit: cliente_cuit, direccion: v.datos_extra?.para_facturar?.cliente?.direccion }));
+      return { ok: true, ...r, ya_estaba: true };
+    }
+    if (v.cancelada) return { ok: false, error: 'Esa venta está anulada: no se emitió nada.' };
+
+    pf = v.datos_extra?.para_facturar || null;
+    const falta = cobro.faltaCobrar(v);
+    if (falta) {
+      // No se emite. Queda anotado qué factura hay que hacer cuando se cobre.
+      if (!pf?.al_cobrar) {
+        await anotarEnVenta(ventaId, { para_facturar: { tipo: pedido.tipo_comprobante, cliente: pedido.cliente || null, al_cobrar: true } });
+      }
+      console.log(`⏸ Venta ${ventaId}: no se factura, ${falta}`);
+      return { ok: false, espera_pago: true, error: `No se emitió: ${falta}. La factura sale cuando se cobre.` };
+    }
+
+    if (pf?.al_cobrar) {
+      if (v.factura_revision && !pedido.repetir) {
+        return { ok: false, error: 'Esa venta ya la resolvió el dueño en «Facturas sin CAE»: no se emitió nada.' };
+      }
+      if (pf.pedida_en && !pedido.repetir) {
+        return { ok: false, dudosa: true, error: 'Esa factura ya se pidió y no llegó la respuesta de ARCA: puede haber salido.' };
+      }
+      payload = { ...pedido, sucursal_id: v.sucursal_id, total: Number(v.monto_total) || 0,
+        tipo_comprobante: pf.tipo || pedido.tipo_comprobante, cliente: pf.tipo ? (pf.cliente || null) : (pedido.cliente || null) };
+      if (!pedido.repetir) {
+        // Se reserva en la base antes de ir a ARCA. Si el servicio se corta
+        // justo ahí, al volver no la pide de nuevo sin saber si salió.
+        const turno = randomUUID();
+        pf = { ...pf, pedida_en: new Date().toISOString(), turno };
+        const reserva = await anotarEnVenta(ventaId, { para_facturar: pf });
+        if (!reserva.ok) throw new Error('no se pudo reservar la venta en la base (' + (reserva.error?.message || reserva.error) + ')');
+        propia = true;
+        const otra = await leerVenta(ventaId);
+        if (!otra || otra.datos_extra?.para_facturar?.turno !== turno) {
+          return { ok: false, error: 'Esa venta la está facturando otro proceso: no se pidió nada.' };
+        }
+      }
+    }
+  }
+
+  // Suelta la reserva cuando ARCA contestó que no: el reloj la vuelve a pedir.
+  const alFallar = async (e) => {
+    const patch = {
+      factura_error: String(e.message || 'error desconocido').slice(0, 300),
+      factura_error_at: new Date().toISOString(),
+    };
+    if (pf?.al_cobrar && propia) {
+      const { pedida_en, turno, ...suelta } = pf;
+      // En duda, la reserva se vuelve a escribir: el servidor del posnet guarda
+      // datos_extra entero y pudo pisarla mientras ARCA contestaba.
+      patch.para_facturar = e.dudosa ? pf
+        : { ...suelta, intentos: (Number(pf.intentos) || 0) + 1, ultimo_intento: patch.factura_error_at };
+    }
+    // La factura no salió. Antes esto moría en un mensaje que el vendedor
+    // veía una vez y desaparecía; queda anotado en la venta, así la pantalla
+    // de revisión puede mostrarlo después.
+    const r = await anotarEnVenta(ventaId, patch);
+    if (!r.ok) console.error('❌ Tampoco se pudo anotar el error en la venta:', r.error?.message || r.error);
+  };
+
+  let resultado;
+  try {
+    resultado = await emitirComprobante(payload);
+  } catch (e) {
+    await alFallar(e);
+    throw e;
+  }
+  if (ventaId) recordarEmitida(ventaId, { ...resultado, cliente_cuit: payload.cliente?.cuit || null });
+
+  // ── A partir de acá la factura YA EXISTE en ARCA ──
+  // Todo lo que siga puede fallar, pero nunca debe hacernos responder
+  // que la factura no salió: si el POS creyera que falló, la volvería
+  // a emitir y tendríamos un comprobante duplicado ante ARCA. Los
+  // problemas de guardado viajan en "aviso", no en "ok".
+  const avisos = [];
+
+  // 1. Registro fiscal propio. Upsert contra la clave única del
+  //    comprobante, así un reintento nunca duplica la fila.
+  const guardado = await conReintento(() =>
+    sb.schema('ops').from('facturas_emitidas').upsert({
+      sucursal_id: payload.sucursal_id,
+      venta_pos_id: ventaId,
+      punto_venta: resultado.punto_venta,
+      tipo_comprobante: resultado.tipo_comprobante,
+      numero: resultado.numero,
+      cae: resultado.cae,
+      cae_vencimiento: resultado.cae_vencimiento,
+      importe_total: resultado.importe_total,
+      importe_neto: resultado.importe_neto,
+      importe_iva: resultado.importe_iva,
+      cliente_cuit: payload.cliente?.cuit || null,
+      cliente_razon_social: payload.cliente?.razon_social || null,
+    }, { onConflict: 'punto_venta,tipo_comprobante,numero' })
+  );
+  if (!guardado.ok) {
+    console.error('❌ No se pudo guardar en facturas_emitidas:', guardado.error?.message || guardado.error);
+    avisos.push('el comprobante salió pero no se pudo guardar en el registro fiscal');
+  }
+
+  // 2. El dato fiscal dentro de la venta, para el ticket y las
+  //    pantallas. Mismos nombres de campo que usaba el frontend.
+  const anotado = await anotarEnVenta(ventaId, datosFiscales(resultado, payload.cliente));
+  if (!anotado.ok) {
+    console.error('❌ No se pudo anotar el CAE en la venta:', anotado.error?.message || anotado.error);
+    avisos.push('el comprobante salió pero no quedó anotado en la venta');
+  }
+
+  return { ok: true, ...resultado, ...(avisos.length ? { aviso: avisos.join(' · ') } : {}) };
+}
+
+// ── EL RELOJ: LAS COBRADAS QUE QUEDARON SIN FACTURA ────────────────────
+// Solo toca ventas con la marca al_cobrar. FACTURAR_AL_COBRAR=no lo apaga
+// (el control de arriba sigue igual). En un entorno de prueba de Railway que
+// copie estas variables tampoco corre: dos relojes sobre la misma base podrían
+// pedir la misma factura a la vez.
+const ENTORNO = String(process.env.RAILWAY_ENVIRONMENT_NAME || '').trim().toLowerCase();
+const RELOJ_ACTIVO = !/^(no|0|false)$/i.test(String(process.env.FACTURAR_AL_COBRAR || '').trim())
+  && (!ENTORNO || ENTORNO === 'production');
+const RELOJ_MS = Number(process.env.FACTURAR_AL_COBRAR_MS) || 20000;
+const DUDOSAS_VISTAS = new Set();
+let REVISANDO = false;
+async function facturarCobradas() {
+  if (REVISANDO) return;
+  REVISANDO = true;
+  try {
+    const desde = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const { data, error } = await ops().from('ventas_pos').select('*')
+      .eq('estado_pago', 'confirmado').not('cancelada', 'is', true)
+      .eq('datos_extra->para_facturar->>al_cobrar', 'true').is('datos_extra->>cae', null)
+      .gte('created_at', desde).order('id').limit(100);
+    if (error) { console.error('[al cobrar] no se pudo leer la base:', error.message); return; }
+    for (const v of data || []) {
+      const pf = v.datos_extra.para_facturar;
+      if (v.factura_revision || cobro.faltaCobrar(v)) continue;   // el dueño ya la resolvió, o no se cobró
+      if (pf.pedida_en) {
+        // En duda: no se vuelve a pedir sola. Se mira una vez por si el
+        // comprobante está en el registro y solo faltaba copiarlo.
+        if (DUDOSAS_VISTAS.has(v.id) || Date.now() - new Date(pf.pedida_en).getTime() < 3 * 60000) continue;
+        DUDOSAS_VISTAS.add(v.id);
+      } else if (!cobro.tocaReintentar(pf)) continue;
+      try {
+        const r = await encolar(() => facturarPedido({ venta_pos_id: v.id }));
+        if (r.ok && !r.ya_estaba) console.log(`🧾 Venta ${v.id} facturada al cobrarse · CAE ${r.cae}`);
+        else if (!r.ok) console.warn(`[al cobrar] venta ${v.id}: ${r.error}`);
+      } catch (e) { console.error(`[al cobrar] venta ${v.id}:`, e.message); }
+    }
+  } catch (e) {
+    console.error('[al cobrar]', e.message);
+  } finally { REVISANDO = false; }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -255,6 +494,7 @@ const server = http.createServer(async (req, res) => {
     const proteccion = {
       sesion: EXIGIR_SESION ? 'exigida' : 'sin exigir (falta EXIGIR_SESION=si)',
       origenes: ORIGENES.length ? ORIGENES : 'cualquiera',
+      posnet: 'factura recién con el pago aprobado' + (RELOJ_ACTIVO ? '' : ' (reloj apagado)'),
     };
     try {
       const estadoArca = await afip.ElectronicBilling.getServerStatus();
@@ -294,75 +534,13 @@ const server = http.createServer(async (req, res) => {
       catch { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: 'JSON inválido' })); return; }
 
       try {
-        const resultado = await encolar(() => emitirComprobante(payload));
-
-        // ── A partir de acá la factura YA EXISTE en ARCA ──
-        // Todo lo que siga puede fallar, pero nunca debe hacernos responder
-        // que la factura no salió: si el POS creyera que falló, la volvería
-        // a emitir y tendríamos un comprobante duplicado ante ARCA. Los
-        // problemas de guardado viajan en "aviso", no en "ok".
-        const avisos = [];
-
-        // 1. Registro fiscal propio. Upsert contra la clave única del
-        //    comprobante, así un reintento nunca duplica la fila.
-        const guardado = await conReintento(() =>
-          sb.schema('ops').from('facturas_emitidas').upsert({
-            sucursal_id: payload.sucursal_id,
-            venta_pos_id: payload.venta_pos_id || null,
-            punto_venta: resultado.punto_venta,
-            tipo_comprobante: resultado.tipo_comprobante,
-            numero: resultado.numero,
-            cae: resultado.cae,
-            cae_vencimiento: resultado.cae_vencimiento,
-            importe_total: resultado.importe_total,
-            importe_neto: resultado.importe_neto,
-            importe_iva: resultado.importe_iva,
-            cliente_cuit: payload.cliente?.cuit || null,
-            cliente_razon_social: payload.cliente?.razon_social || null,
-          }, { onConflict: 'punto_venta,tipo_comprobante,numero' })
-        );
-        if (!guardado.ok) {
-          console.error('❌ No se pudo guardar en facturas_emitidas:', guardado.error?.message || guardado.error);
-          avisos.push('el comprobante salió pero no se pudo guardar en el registro fiscal');
-        }
-
-        // 2. El dato fiscal dentro de la venta, para el ticket y las
-        //    pantallas. Mismos nombres de campo que usaba el frontend.
-        const anotado = await anotarEnVenta(payload.venta_pos_id, {
-          cae: resultado.cae,
-          cae_vencimiento: resultado.cae_vencimiento,
-          numero_comprobante: resultado.numero,
-          punto_venta: resultado.punto_venta,
-          importe_iva: resultado.importe_iva,
-          importe_neto: resultado.importe_neto,
-          tipo_comprobante_detalle: resultado.tipo_comprobante,
-          cliente_cuit: payload.cliente?.cuit || null,
-          cliente_direccion: payload.cliente?.direccion || null,
-        });
-        if (!anotado.ok) {
-          console.error('❌ No se pudo anotar el CAE en la venta:', anotado.error?.message || anotado.error);
-          avisos.push('el comprobante salió pero no quedó anotado en la venta');
-        }
-
+        const r = await encolar(() => facturarPedido(payload));
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, ...resultado, ...(avisos.length ? { aviso: avisos.join(' · ') } : {}) }));
+        res.end(JSON.stringify(r));
       } catch (e) {
         console.error('❌ Error al facturar:', e.message, e.data || '');
-
-        // La factura no salió. Antes esto moría en un mensaje que el
-        // vendedor veía una vez y desaparecía; ahora queda anotado en la
-        // venta, así la pantalla de revisión puede mostrarlo después.
-        try {
-          await anotarEnVenta(payload.venta_pos_id, {
-            factura_error: String(e.message || 'error desconocido').slice(0, 300),
-            factura_error_at: new Date().toISOString(),
-          });
-        } catch (e2) {
-          console.error('❌ Tampoco se pudo anotar el error en la venta:', e2.message);
-        }
-
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: e.message, detalle: e.data || null }));
+        res.end(JSON.stringify({ ok: false, error: e.message, detalle: e.data || null, ...(e.dudosa ? { dudosa: true } : {}) }));
       }
     });
     return;
@@ -380,4 +558,6 @@ server.listen(PORT, () => {
     ? '🔒 /facturar exige la sesión de un usuario activo del equipo'
     : '⚠ /facturar todavía NO exige sesión: prendé EXIGIR_SESION=si cuando Cyron ya mande el token');
   if (ORIGENES.length) console.log(`🌐 Navegadores permitidos: ${ORIGENES.join(', ')}`);
+  if (RELOJ_ACTIVO) setInterval(facturarCobradas, RELOJ_MS);
+  console.log(RELOJ_ACTIVO ? '💳 Las ventas de posnet se facturan al cobrarse' : '⚠ Reloj de facturas al cobrarse APAGADO (FACTURAR_AL_COBRAR=no, o no es producción)');
 });

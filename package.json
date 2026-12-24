@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node pruebas/sesion.js"
+    "test": "node pruebas/sesion.js && node pruebas/al-cobrar.js"
   },
   "dependencies": {
     "@afipsdk/afip.js": "^1.2.3",

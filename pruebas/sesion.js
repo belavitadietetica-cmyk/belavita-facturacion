@@ -49,6 +49,12 @@ function levantarBase() {
           const id = String(url.searchParams.get('id') || '').replace(/^eq\./, '');
           return json(200, FILAS_OPS[id] || []);
         }
+        // La venta que se factura: cobrada en efectivo y sin factura todavía.
+        if (req.method === 'GET' && url.pathname === '/rest/v1/ventas_pos') {
+          const id = String(url.searchParams.get('id') || '').replace(/^eq\./, '');
+          return json(200, id ? [{ id, sucursal_id: 'galpon', medio_pago: 'efectivo', estado_pago: 'confirmado', cancelada: false, monto_total: 121000, datos_extra: null }] : []);
+        }
+        if (req.method === 'GET' && url.pathname === '/rest/v1/facturas_emitidas') return json(200, []);
         if (req.method === 'POST' && url.pathname === '/rest/v1/facturas_emitidas') return json(201, []);
         if (req.method === 'POST' && url.pathname === '/rest/v1/rpc/registrar_cae') return json(200, null);
         return json(404, { message: 'ruta falsa no prevista: ' + req.method + ' ' + url.pathname });
@@ -121,7 +127,7 @@ function chequear(nombre, condicion, detalle) {
   r = await pedir('POST', '/facturar', { cuerpo: FACTURA });
   chequear('sin token todavía factura (no corta nada al desplegar)', r.estado === 200 && r.json && r.json.ok === true && emisiones() === antes + 1, r);
   chequear('y lo deja anotado en el log', /sin sesión válida/.test(logServicio), logServicio.slice(-300));
-  r = await pedir('POST', '/facturar', { cuerpo: FACTURA, token: 'tok-activo' });
+  r = await pedir('POST', '/facturar', { cuerpo: { ...FACTURA, venta_pos_id: 'venta-1b' }, token: 'tok-activo' });
   chequear('con sesión válida factura y anota quién la pidió', r.json && r.json.ok === true && /pedida por activo@lavadero\.test/.test(logServicio), r);
   r = await pedir('GET', '/salud');
   chequear('/salud dice que la sesión todavía no se exige', r.json && /sin exigir/.test(r.json.sesion || ''), r.json);
