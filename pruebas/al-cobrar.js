@@ -137,6 +137,22 @@ const deVenta = (v) => facturas.filter((f) => f.venta_pos_id === v.id).length;
   n = emitidas(); r = await pedir({ sucursal_id: 'l1', tipo_comprobante: 'factura_b', total: 500, venta_pos_id: null });
   chequear('una factura sin venta: emite', r.ok && emitidas() === n + 1, r);
 
+  console.log('\n3 bis · Factura B con nombre y DNI (29/12)');
+  const doc = () => (log.match(/ARCA_DOC (.*)/g) || []).pop();
+  const conDni = (dni, mas = {}) => pedido(nueva({ medio_pago: 'efectivo', estado_pago: 'confirmado', datos_extra: { origen: 'encargo' } }),
+    { cliente: { razon_social: 'Marcela Pérez', dni }, ...mas });
+  let p = conDni('30.123.456', { total: 33800 }); r = await pedir(p); v = venta(p.venta_pos_id);
+  chequear('va a ARCA al DNI, como consumidor final', r.ok && doc() === 'ARCA_DOC 96 30123456 5' && r.cliente_dni === '30123456', [r, doc()]);
+  chequear('por el total que se le pide (un encargo con algo sacado), una sola', r.importe_total === 33800 && deVenta(v) === 1, r);
+  chequear('queda en la venta y el nombre en el registro', v.datos_extra.cliente_dni === '30123456' && v.datos_extra.cliente_nombre_factura === 'Marcela Pérez' && v.datos_extra.origen === 'encargo'
+    && facturas.find((f) => f.venta_pos_id === v.id).cliente_razon_social === 'Marcela Pérez', v.datos_extra);
+  n = emitidas(); r = await pedir(p); chequear('repetirla no saca otra', r.ok && r.ya_estaba && emitidas() === n, r);
+  for (const [nm, d] of [['sin DNI', undefined], ['vacío', ''], ['corto', '12345'], ['un CUIT', '20301234561'], ['letras', 'abc']]) {
+    r = await pedir(conDni(d)); chequear(`DNI ${nm}: a Consumidor Final, sin documento`, r.ok && doc() === 'ARCA_DOC 99 0 5' && !('cliente_dni' in r), [r, doc()]);
+  }
+  p = conDni('30123456', { tipo_comprobante: 'factura_a' }); p.cliente.cuit = '20111111112'; r = await pedir(p);
+  chequear('la A sigue yendo al CUIT', r.ok && doc() === 'ARCA_DOC 80 20111111112 1' && !('cliente_dni' in r), [r, doc()]);
+
   console.log('\n4 · Cuando algo falla');
   v = nueva(); cobrada(v); arca('rechaza'); r = await pedir(pedido(v));
   chequear('ARCA dice que no: queda para reintentar, sin reserva', !r.ok && !r.dudosa && v.datos_extra.para_facturar.intentos === 1 && !v.datos_extra.para_facturar.pedida_en && /10016/.test(v.datos_extra.factura_error), v.datos_extra);

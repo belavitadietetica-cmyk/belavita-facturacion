@@ -29,6 +29,7 @@ Module._load = function (pedido, padre, esPrincipal) {
             }
             numero = datos.CbteDesde;
             console.log('ARCA_EMITIO ' + JSON.stringify({ PtoVta: datos.PtoVta, CbteTipo: datos.CbteTipo, ImpTotal: datos.ImpTotal }));
+            console.log('ARCA_DOC ' + datos.DocTipo + ' ' + datos.DocNro + ' ' + datos.CondicionIVAReceptorId);
             // La factura salió, pero la respuesta no llegó.
             if (m === 'sin_respuesta') throw new Error('timeout of 30000ms exceeded');
             return { CAE: '761234567890' + numero, CAEFchVto: '2026-10-22' };
