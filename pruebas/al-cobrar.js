@@ -153,6 +153,18 @@ const deVenta = (v) => facturas.filter((f) => f.venta_pos_id === v.id).length;
   p = conDni('30123456', { tipo_comprobante: 'factura_a' }); p.cliente.cuit = '20111111112'; r = await pedir(p);
   chequear('la A sigue yendo al CUIT', r.ok && doc() === 'ARCA_DOC 80 20111111112 1' && !('cliente_dni' in r), [r, doc()]);
 
+  console.log('\n3 ter · Factura B con CUIL (30/12)');
+  const conCuil = (cuil, mas = {}) => { const x = conDni(undefined, mas); x.cliente.cuil = cuil; return x; };
+  p = conCuil('20-30123456-3', { total: 33800 }); r = await pedir(p); v = venta(p.venta_pos_id);
+  chequear('va a ARCA al CUIL, como consumidor final', r.ok && doc() === 'ARCA_DOC 86 20301234563 5' && r.cliente_cuil === '20301234563' && !('cliente_dni' in r), [r, doc()]);
+  chequear('queda en la venta con el nombre', v.datos_extra.cliente_cuil === '20301234563' && v.datos_extra.cliente_nombre_factura === 'Marcela Pérez' && !v.datos_extra.cliente_dni, v.datos_extra);
+  n = emitidas(); r = await pedir(p); chequear('repetirla no saca otra', r.ok && r.ya_estaba && emitidas() === n, r);
+  for (const [nm, c] of [['con el verificador mal', '20301234561'], ['de una empresa', '30711111118'], ['corto', '2030123456'], ['vacío', '']]) {
+    r = await pedir(conCuil(c)); chequear(`CUIL ${nm}: no va a ARCA`, r.ok && doc() === 'ARCA_DOC 99 0 5' && !('cliente_cuil' in r), [r, doc()]);
+  }
+  p = conCuil('20301234563', { tipo_comprobante: 'factura_a' }); p.cliente.cuit = '20111111112'; r = await pedir(p);
+  chequear('con CUIL, la A sigue yendo al CUIT', r.ok && doc() === 'ARCA_DOC 80 20111111112 1' && !('cliente_cuil' in r), [r, doc()]);
+
   console.log('\n4 · Cuando algo falla');
   v = nueva(); cobrada(v); arca('rechaza'); r = await pedir(pedido(v));
   chequear('ARCA dice que no: queda para reintentar, sin reserva', !r.ok && !r.dudosa && v.datos_extra.para_facturar.intentos === 1 && !v.datos_extra.para_facturar.pedida_en && /10016/.test(v.datos_extra.factura_error), v.datos_extra);
