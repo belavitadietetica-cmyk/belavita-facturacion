@@ -188,6 +188,15 @@ function dniDe(tipo_comprobante, cliente) {
   const d = String((cliente && cliente.dni) || '').replace(/\D/g, '').replace(/^0+/, '');
   return /^\d{7,8}$/.test(d) ? d : null;
 }
+// (30/12) O con su CUIL (DocTipo 86), que es lo que pide alguna obra social:
+// 11 números, de una persona y con el verificador bien. Si no, no va.
+function cuilDe(tipo_comprobante, cliente) {
+  if (tipo_comprobante === 'factura_a') return null;
+  const c = String((cliente && cliente.cuil) || '').replace(/\D/g, '');
+  if (!/^2[0-7]\d{9}$/.test(c)) return null;
+  const suma = [5, 4, 3, 2, 7, 6, 5, 4, 3, 2].reduce((s, p, i) => s + p * Number(c[i]), 0);
+  return (11 - suma % 11) % 11 === Number(c[10]) ? c : null;
+}
 
 // Arma y emite un comprobante — separado de la parte HTTP para poder
 // testearlo o reusarlo fácil
@@ -204,7 +213,8 @@ async function emitirComprobante({ sucursal_id, punto_venta, tipo_comprobante, t
   const esFacturaA = tipo_comprobante === 'factura_a';
   const esFacturaC = tipo_comprobante === 'factura_c';
 
-  const dni = dniDe(tipo_comprobante, cliente);
+  const cuil = cuilDe(tipo_comprobante, cliente);
+  const dni = cuil ? null : dniDe(tipo_comprobante, cliente);
 
   // ── Los importes ────────────────────────────────────────────────────
   // FACTURA A y B: el emisor es Responsable Inscripto y SÍ discrimina IVA.
@@ -226,8 +236,8 @@ async function emitirComprobante({ sucursal_id, punto_venta, tipo_comprobante, t
     PtoVta: puntoVenta,
     CbteTipo: cbteTipo,
     Concepto: 1, // Productos
-    DocTipo: esFacturaA ? 80 : dni ? 96 : 99, // 80 = CUIT, 96 = DNI, 99 = Consumidor Final
-    DocNro: esFacturaA ? parseInt(cliente?.cuit, 10) : dni ? parseInt(dni, 10) : 0,
+    DocTipo: esFacturaA ? 80 : cuil ? 86 : dni ? 96 : 99, // 80 = CUIT, 86 = CUIL, 96 = DNI, 99 = Consumidor Final
+    DocNro: esFacturaA ? parseInt(cliente?.cuit, 10) : cuil || dni ? parseInt(cuil || dni, 10) : 0,
     ImpTotal: total,
     ImpTotConc: 0,
     ImpNeto: neto,
@@ -268,6 +278,7 @@ async function emitirComprobante({ sucursal_id, punto_venta, tipo_comprobante, t
     importe_iva: iva,
     // Solo si fue a ARCA con ese documento: el ticket y su QR lo dicen.
     ...(dni ? { cliente_dni: dni } : {}),
+    ...(cuil ? { cliente_cuil: cuil } : {}),
   };
 }
 
@@ -313,7 +324,8 @@ async function facturaDe(v) {
     return { cae: dx.cae, cae_vencimiento: dx.cae_vencimiento || null, numero: dx.numero_comprobante || null, punto_venta: dx.punto_venta || null,
       tipo_comprobante: dx.tipo_comprobante_detalle || null, importe_total: Number(v.monto_total) || 0,
       importe_neto: dx.importe_neto ?? null, importe_iva: dx.importe_iva ?? null, cliente_cuit: dx.cliente_cuit || null,
-      ...(dx.cliente_dni ? { cliente_dni: dx.cliente_dni } : {}) };
+      ...(dx.cliente_dni ? { cliente_dni: dx.cliente_dni } : {}),
+      ...(dx.cliente_cuil ? { cliente_cuil: dx.cliente_cuil } : {}) };
   }
   return EMITIDAS.get(String(v.id)) || null;
 }
@@ -328,7 +340,9 @@ const datosFiscales = (r, cliente) => ({
   tipo_comprobante_detalle: r.tipo_comprobante,
   cliente_cuit: cliente?.cuit || null,
   cliente_direccion: cliente?.direccion || null,
-  ...(r.cliente_dni ? { cliente_dni: r.cliente_dni, cliente_nombre_factura: String(cliente?.razon_social || '').slice(0, 120) || null } : {}),
+  ...(r.cliente_cuil ? { cliente_cuil: r.cliente_cuil } : {}),
+  ...(r.cliente_dni ? { cliente_dni: r.cliente_dni } : {}),
+  ...(r.cliente_dni || r.cliente_cuil ? { cliente_nombre_factura: String(cliente?.razon_social || '').slice(0, 120) || null } : {}),
 });
 
 // Un pedido de factura, de punta a punta. Corre SIEMPRE adentro de la cola:
